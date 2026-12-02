@@ -148,7 +148,7 @@ BOT_USERNAME = "@KrakazeBaseApp"
 BOT_URL = "https://t.me/KrakazeBaseApp"
 MINI_APP_URL = os.environ.get(
     "MINI_APP_URL",
-    "https://ais-pre-cbj2z6d3d2pmeqsys63xaw-592241906427.us-west2.run.app",
+    "https://bot11234.vercel.app/",
 ).strip()
 
 BOT_TOKEN = os.environ.get("BOT_TOKEN", "9065482185:AAHXryCjfdp865xCLIAV4oeFpuho5pddDSY")

@@ -109,7 +109,6 @@ export class FirestoreDatabaseSync {
         : '',
       path.resolve(this.rootDir, 'firebase-service-account.json'),
       path.resolve(this.rootDir, 'firebase_credentials.json'),
-      path.resolve(this.rootDir, 'public/assets/aistudio/firebase-service-account_adc8a9ef.json'),
     ].filter(Boolean);
 
     for (const candidate of candidates) {
