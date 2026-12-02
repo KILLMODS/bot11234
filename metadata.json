@@ -1,0 +1,6 @@
+{
+  "name": "KrakazeSkamBase",
+  "description": "Антискам-база и проверка профилей Telegram (@KrakazeBaseApp) в стиле iOS Liquid Glass",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
