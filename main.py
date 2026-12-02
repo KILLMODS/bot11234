@@ -5143,12 +5143,21 @@ async def _ensure_telethon_client_locked(api_id: int, api_hash: str):
     desired_creds = (api_id, api_hash, BOT_TOKEN)
     sess_sig = _mtproto_session_signature(api_id, api_hash)
 
-    if _MTPROTO_CLIENT is None or _MTPROTO_CREDS != desired_creds:
+    try:
+        current_loop = asyncio.get_running_loop()
+    except RuntimeError:
+        current_loop = None
+
+    client_loop = getattr(_MTPROTO_CLIENT, "loop", None) if _MTPROTO_CLIENT is not None else None
+    loop_mismatch = bool(_MTPROTO_CLIENT is not None and current_loop is not None and client_loop is not current_loop)
+
+    if _MTPROTO_CLIENT is None or _MTPROTO_CREDS != desired_creds or loop_mismatch:
         if _MTPROTO_CLIENT is not None:
-            try:
-                await _MTPROTO_CLIENT.disconnect()
-            except Exception:
-                pass
+            if not loop_mismatch:
+                try:
+                    await asyncio.wait_for(_MTPROTO_CLIENT.disconnect(), timeout=3.0)
+                except Exception:
+                    pass
             _MTPROTO_CLIENT = None
 
         saved_sig = db_get_setting("mtproto_session_sig", "").strip()
@@ -6218,11 +6227,18 @@ async def _scan_chat_and_collect_users(
                 own_user_client = False
                 if user_sess_str:
                     mt_client = TelegramClient(StringSession(user_sess_str), api_id, api_hash)
-                    await mt_client.connect()
-                    if await mt_client.is_user_authorized():
-                        own_user_client = True
-                    else:
-                        await mt_client.disconnect()
+                    try:
+                        await mt_client.connect()
+                        if await mt_client.is_user_authorized():
+                            own_user_client = True
+                        else:
+                            await mt_client.disconnect()
+                            mt_client = None
+                    except Exception:
+                        try:
+                            await mt_client.disconnect()
+                        except Exception:
+                            pass
                         mt_client = None
 
                 if mt_client is None:
@@ -17597,8 +17613,15 @@ async def post_init_setup(application: Application) -> None:
 
 
 async def post_shutdown_cleanup(application: Application) -> None:
-    global _FALLBACK_ROTATION_TASK
+    global _FALLBACK_ROTATION_TASK, _MTPROTO_CLIENT, _MTPROTO_CREDS
     await _cleanup_pending_user_auth(None)
+    if _MTPROTO_CLIENT is not None:
+        try:
+            await asyncio.wait_for(_MTPROTO_CLIENT.disconnect(), timeout=4.0)
+        except Exception:
+            pass
+        _MTPROTO_CLIENT = None
+        _MTPROTO_CREDS = None
     if _FALLBACK_ROTATION_TASK and not _FALLBACK_ROTATION_TASK.done():
         _FALLBACK_ROTATION_TASK.cancel()
         try:
