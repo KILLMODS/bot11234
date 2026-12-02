@@ -6,14 +6,19 @@ import {
   liquidFlowDownVariants,
 } from '../lib/motion';
 import { triggerHaptic } from '../lib/telegram';
-import type { HealthStats, TabId } from '../types';
+import type { HealthStatus, TabId } from '../types';
 
 interface HomeViewProps {
   onNavigate: (tab: TabId) => void;
-  stats: HealthStats | null;
+  health: HealthStatus | null;
 }
 
-export function HomeView({ onNavigate, stats }: HomeViewProps) {
+export function HomeView({ onNavigate, health }: HomeViewProps) {
+  const stats = health?.stats;
+  const dbDisconnected = Boolean(
+    health && !health.firestoreConnected && stats && stats.scammers === 0 && stats.guarantors === 0,
+  );
+
   return (
     <motion.section
       variants={liquidFlowDownVariants}
@@ -83,12 +88,22 @@ export function HomeView({ onNavigate, stats }: HomeViewProps) {
         </motion.button>
       </div>
 
-      {stats && (
+      {stats && !dbDisconnected && (
         <motion.p
           variants={liquidFlowChildVariants}
           className="text-[13px] font-medium text-[var(--ink-secondary)] font-mono-tabular"
         >
           В базе: {stats.scammers.toLocaleString('ru-RU')} записей · {stats.guarantors.toLocaleString('ru-RU')} гарантов
+        </motion.p>
+      )}
+
+      {dbDisconnected && (
+        <motion.p
+          variants={liquidFlowChildVariants}
+          className="text-[13px] font-medium text-amber-600 dark:text-amber-400"
+        >
+          База не подключена к Firestore: проверьте переменную FIREBASE_SERVICE_ACCOUNT_JSON на сервере
+          {health?.syncError ? ` (${health.syncError})` : ''}.
         </motion.p>
       )}
     </motion.section>

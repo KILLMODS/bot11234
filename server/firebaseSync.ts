@@ -27,6 +27,47 @@ function base64Url(input: Buffer | string): string {
   return buf.toString('base64').replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+function parseJsonOrBase64Creds(rawInput: string): ServiceAccountCreds | null {
+  let raw = rawInput.trim();
+  if (!raw) return null;
+
+  if ((raw.startsWith("'") && raw.endsWith("'")) || (raw.startsWith('"') && raw.endsWith('"'))) {
+    try {
+      const unwrapped = JSON.parse(raw);
+      if (typeof unwrapped === 'string') {
+        raw = unwrapped.trim();
+      }
+    } catch {
+      raw = raw.slice(1, -1).trim();
+    }
+  }
+
+  if (!raw.startsWith('{')) {
+    try {
+      const decoded = Buffer.from(raw, 'base64').toString('utf8').trim();
+      if (decoded.startsWith('{')) {
+        raw = decoded;
+      }
+    } catch {
+      // Not base64
+    }
+  }
+
+  try {
+    const parsed = JSON.parse(raw) as ServiceAccountCreds;
+    if (parsed.project_id && parsed.client_email && parsed.private_key) {
+      return {
+        project_id: parsed.project_id.trim(),
+        client_email: parsed.client_email.trim(),
+        private_key: parsed.private_key.replace(/\\n/g, '\n'),
+      };
+    }
+  } catch {
+    // Malformed JSON
+  }
+  return null;
+}
+
 export class FirestoreDatabaseSync {
   private readonly rootDir: string;
   private readonly dbPath: string;
@@ -37,6 +78,8 @@ export class FirestoreDatabaseSync {
   private lastRemoteSha256 = '';
   private dirty = false;
   private syncInFlight: Promise<boolean> | null = null;
+  private connected = false;
+  private lastError: string | null = null;
 
   constructor(rootDir: string, dbPath: string) {
     this.rootDir = rootDir;
@@ -45,16 +88,19 @@ export class FirestoreDatabaseSync {
   }
 
   private loadCredentials(): ServiceAccountCreds | null {
-    const inlineJson = (process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '').trim();
-    if (inlineJson) {
-      try {
-        const parsed = JSON.parse(inlineJson) as ServiceAccountCreds;
-        if (parsed.project_id && parsed.client_email && parsed.private_key) {
-          return parsed;
-        }
-      } catch {
-        // Ignore malformed env JSON and try files
-      }
+    const inlineJson = process.env.FIREBASE_SERVICE_ACCOUNT_JSON || '';
+    const fromEnvJson = parseJsonOrBase64Creds(inlineJson);
+    if (fromEnvJson) return fromEnvJson;
+
+    const splitProject = (process.env.FIREBASE_PROJECT_ID || '').trim();
+    const splitEmail = (process.env.FIREBASE_CLIENT_EMAIL || '').trim();
+    const splitKey = (process.env.FIREBASE_PRIVATE_KEY || '').trim();
+    if (splitProject && splitEmail && splitKey) {
+      return {
+        project_id: splitProject,
+        client_email: splitEmail,
+        private_key: splitKey.replace(/\\n/g, '\n'),
+      };
     }
 
     const candidates = [
@@ -69,10 +115,8 @@ export class FirestoreDatabaseSync {
     for (const candidate of candidates) {
       try {
         if (fs.existsSync(candidate)) {
-          const parsed = JSON.parse(fs.readFileSync(candidate, 'utf8')) as ServiceAccountCreds;
-          if (parsed.project_id && parsed.client_email && parsed.private_key) {
-            return parsed;
-          }
+          const parsed = parseJsonOrBase64Creds(fs.readFileSync(candidate, 'utf8'));
+          if (parsed) return parsed;
         }
       } catch {
         // Try next candidate
@@ -85,55 +129,74 @@ export class FirestoreDatabaseSync {
     return this.creds !== null;
   }
 
+  public isConnected(): boolean {
+    return this.connected;
+  }
+
+  public getLastError(): string | null {
+    return this.lastError;
+  }
+
   public markDirty(): void {
     this.dirty = true;
   }
 
   private async getAccessToken(): Promise<string | null> {
-    if (!this.creds) return null;
+    if (!this.creds) {
+      this.lastError = 'FIREBASE_SERVICE_ACCOUNT_JSON не задан в переменных окружения.';
+      return null;
+    }
     const now = Date.now();
     if (this.accessToken && this.tokenExpiryMs > now + 90_000) {
       return this.accessToken;
     }
 
-    const iat = Math.floor(now / 1000);
-    const header = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
-    const payload = base64Url(
-      JSON.stringify({
-        iss: this.creds.client_email,
-        scope: 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/cloud-platform',
-        aud: 'https://oauth2.googleapis.com/token',
-        exp: iat + 3600,
-        iat,
-      }),
-    );
+    try {
+      const iat = Math.floor(now / 1000);
+      const header = base64Url(JSON.stringify({ alg: 'RS256', typ: 'JWT' }));
+      const payload = base64Url(
+        JSON.stringify({
+          iss: this.creds.client_email,
+          scope: 'https://www.googleapis.com/auth/datastore https://www.googleapis.com/auth/cloud-platform',
+          aud: 'https://oauth2.googleapis.com/token',
+          exp: iat + 3600,
+          iat,
+        }),
+      );
 
-    const signingInput = `${header}.${payload}`;
-    const pemKey = this.creds.private_key.replace(/\\n/g, '\n');
-    const signer = createSign('RSA-SHA256');
-    signer.update(signingInput);
-    signer.end();
-    const signature = base64Url(signer.sign(pemKey));
-    const assertion = `${signingInput}.${signature}`;
+      const signingInput = `${header}.${payload}`;
+      const signer = createSign('RSA-SHA256');
+      signer.update(signingInput);
+      signer.end();
+      const signature = base64Url(signer.sign(this.creds.private_key));
+      const assertion = `${signingInput}.${signature}`;
 
-    const resp = await fetch('https://oauth2.googleapis.com/token', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
-      body: new URLSearchParams({
-        grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
-        assertion,
-      }),
-      signal: AbortSignal.timeout(12_000),
-    });
+      const resp = await fetch('https://oauth2.googleapis.com/token', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+        body: new URLSearchParams({
+          grant_type: 'urn:ietf:params:oauth:grant-type:jwt-bearer',
+          assertion,
+        }),
+        signal: AbortSignal.timeout(12_000),
+      });
 
-    if (!resp.ok) {
+      if (!resp.ok) {
+        this.lastError = `OAuth2 HTTP ${resp.status}`;
+        return null;
+      }
+      const data = (await resp.json()) as { access_token?: string; expires_in?: number };
+      if (!data.access_token) {
+        this.lastError = 'Не получен OAuth2 access_token';
+        return null;
+      }
+      this.accessToken = data.access_token;
+      this.tokenExpiryMs = now + Number(data.expires_in || 3600) * 1000 - 60_000;
+      return this.accessToken;
+    } catch (err) {
+      this.lastError = err instanceof Error ? err.message : 'Ошибка подписи JWT Firebase';
       return null;
     }
-    const data = (await resp.json()) as { access_token?: string; expires_in?: number };
-    if (!data.access_token) return null;
-    this.accessToken = data.access_token;
-    this.tokenExpiryMs = now + Number(data.expires_in || 3600) * 1000 - 60_000;
-    return this.accessToken;
   }
 
   private getDocUrl(): string {
@@ -142,7 +205,11 @@ export class FirestoreDatabaseSync {
   }
 
   public async pullLatest(force = false): Promise<boolean> {
-    if (!this.creds) return false;
+    if (!this.creds) {
+      this.lastError = 'FIREBASE_SERVICE_ACCOUNT_JSON не задан.';
+      this.connected = false;
+      return false;
+    }
     if (!force && this.dirty) return false;
     const now = Date.now();
     if (!force && this.lastPullAt > 0 && now - this.lastPullAt < 25_000) {
@@ -155,28 +222,43 @@ export class FirestoreDatabaseSync {
     this.syncInFlight = (async () => {
       try {
         const token = await this.getAccessToken();
-        if (!token) return false;
+        if (!token) {
+          this.connected = false;
+          return false;
+        }
 
         const resp = await fetch(this.getDocUrl(), {
           headers: { Authorization: `Bearer ${token}` },
           signal: AbortSignal.timeout(15_000),
         });
         this.lastPullAt = Date.now();
-        if (!resp.ok) return false;
+        if (!resp.ok) {
+          this.lastError = `Firestore HTTP ${resp.status}`;
+          this.connected = false;
+          return false;
+        }
 
         const doc = (await resp.json()) as FirestoreDocResponse;
         const fields = doc.fields;
         const b64 = fields?.data_gzip_b64?.stringValue;
         const remoteSha = fields?.sha256?.stringValue || '';
-        if (!b64) return false;
+        if (!b64) {
+          this.lastError = 'Документ базы в Firestore пуст.';
+          this.connected = false;
+          return false;
+        }
 
         if (!force && remoteSha && remoteSha === this.lastRemoteSha256 && fs.existsSync(this.dbPath)) {
+          this.connected = true;
+          this.lastError = null;
           return false;
         }
 
         const compressed = Buffer.from(b64, 'base64');
         const rawDb = gunzipSync(compressed);
         if (!rawDb.subarray(0, 16).equals(Buffer.from('SQLite format 3\0'))) {
+          this.lastError = 'Повреждён заголовок SQLite в Firestore.';
+          this.connected = false;
           return false;
         }
 
@@ -184,7 +266,6 @@ export class FirestoreDatabaseSync {
         fs.writeFileSync(tmpPath, rawDb);
         fs.renameSync(tmpPath, this.dbPath);
 
-        // Remove stale WAL/SHM sidecars if replacing full snapshot
         for (const ext of ['-wal', '-shm']) {
           const sidecar = `${this.dbPath}${ext}`;
           if (fs.existsSync(sidecar)) {
@@ -197,8 +278,12 @@ export class FirestoreDatabaseSync {
         }
 
         this.lastRemoteSha256 = remoteSha || createHash('sha256').update(rawDb).digest('hex');
+        this.connected = true;
+        this.lastError = null;
         return true;
-      } catch {
+      } catch (err) {
+        this.lastError = err instanceof Error ? err.message : 'Ошибка загрузки из Firestore';
+        this.connected = false;
         return false;
       } finally {
         this.syncInFlight = null;
@@ -250,6 +335,8 @@ export class FirestoreDatabaseSync {
         this.lastRemoteSha256 = sha256;
         this.dirty = false;
         this.lastPullAt = Date.now();
+        this.connected = true;
+        this.lastError = null;
         return true;
       }
       return false;

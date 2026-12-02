@@ -61,7 +61,6 @@ export function createApiApp(): express.Express {
   const app = express();
   app.use(express.json({ limit: '1mb' }));
 
-  // Never serve private service account files or bot source backups from public/assets/aistudio
   app.use('/assets/aistudio', (req, res, next) => {
     const lower = req.path.toLowerCase();
     if (lower.endsWith('.json') || lower.endsWith('.py') || !lower.includes('.')) {
@@ -82,6 +81,9 @@ export function createApiApp(): express.Express {
       ok: true,
       botHost: BOT_HOST,
       firestoreConfigured: firestoreSync.isConfigured(),
+      firestoreConnected: firestoreSync.isConnected(),
+      botTokenConfigured: Boolean(BOT_TOKEN),
+      syncError: firestoreSync.getLastError(),
       stats,
     });
   });
@@ -98,6 +100,15 @@ export function createApiApp(): express.Express {
     if (firestoreSync.isConfigured()) {
       const pulled = await firestoreSync.pullLatest(false);
       if (pulled) initDbSchema(DB_PATH);
+    }
+
+    const statsBefore = getDbQuickStats(DB_PATH);
+    if (!firestoreSync.isConfigured() && statsBefore.scammers === 0 && statsBefore.guarantors === 0) {
+      res.status(503).json({
+        ok: false,
+        error: 'База данных не подключена к Firestore. Добавьте FIREBASE_SERVICE_ACCOUNT_JSON в настройки сервера.',
+      });
+      return;
     }
 
     const initDataHeader = req.header('x-telegram-init-data');
@@ -118,7 +129,12 @@ export function createApiApp(): express.Express {
     });
 
     if (!previewOnly && firestoreSync.isConfigured()) {
-      scheduleCloudPush();
+      if (process.env.VERCEL) {
+        const snap = exportCleanSnapshotBuffer(DB_PATH);
+        if (snap) await firestoreSync.pushSnapshot(snap);
+      } else {
+        scheduleCloudPush();
+      }
     }
 
     res.json({ ok: true, result });
@@ -156,7 +172,12 @@ export function createApiApp(): express.Express {
     });
 
     if (firestoreSync.isConfigured()) {
-      scheduleCloudPush();
+      if (process.env.VERCEL) {
+        const snap = exportCleanSnapshotBuffer(DB_PATH);
+        if (snap) await firestoreSync.pushSnapshot(snap);
+      } else {
+        scheduleCloudPush();
+      }
     }
 
     res.json({ ok: true, profile });

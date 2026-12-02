@@ -73,3 +73,11 @@ export interface HealthStats {
   guarantors: number;
   checks: number;
 }
+
+export interface HealthStatus {
+  firestoreConfigured: boolean;
+  firestoreConnected: boolean;
+  botTokenConfigured: boolean;
+  syncError: string | null;
+  stats: HealthStats;
+}

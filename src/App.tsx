@@ -11,7 +11,7 @@ import {
   getTelegramWebApp,
   syncTelegramChromeTheme,
 } from './lib/telegram';
-import type { HealthStats, TabId, ThemeMode } from './types';
+import type { HealthStatus, TabId, ThemeMode } from './types';
 
 const TAB_ORDER: Record<TabId, number> = {
   home: 0,
@@ -25,7 +25,7 @@ export default function App() {
     direction: number;
   }>({ activeTab: 'home', direction: 0 });
   const [theme, setTheme] = useState<ThemeMode>(getInitialThemeMode);
-  const [stats, setStats] = useState<HealthStats | null>(null);
+  const [health, setHealth] = useState<HealthStatus | null>(null);
 
   const navigateTab = (nextTab: TabId) => {
     setNavState((prev) => {
@@ -70,9 +70,15 @@ export default function App() {
     let active = true;
     fetch('/api/health')
       .then((r) => r.json())
-      .then((data: { ok?: boolean; stats?: HealthStats }) => {
+      .then((data: Partial<HealthStatus> & { ok?: boolean }) => {
         if (active && data.ok && data.stats) {
-          setStats(data.stats);
+          setHealth({
+            firestoreConfigured: Boolean(data.firestoreConfigured),
+            firestoreConnected: Boolean(data.firestoreConnected),
+            botTokenConfigured: Boolean(data.botTokenConfigured),
+            syncError: data.syncError ?? null,
+            stats: data.stats,
+          });
         }
       })
       .catch(() => {
@@ -147,7 +153,7 @@ export default function App() {
               animate="center"
               exit="exit"
             >
-              {activeTab === 'home' && <HomeView onNavigate={navigateTab} stats={stats} />}
+              {activeTab === 'home' && <HomeView onNavigate={navigateTab} health={health} />}
               {activeTab === 'search' && <SearchView />}
               {activeTab === 'profile' && <ProfileView onNavigate={navigateTab} />}
             </motion.div>
